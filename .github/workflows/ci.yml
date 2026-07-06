@@ -1,0 +1,65 @@
+# CI for the Python automation stack.
+# Place at the repo root (.github/workflows/) when integrating; paths assume
+# the SUT lives at ../../platform-home-assignment relative to automation/py.
+name: automation-py
+
+on:
+  push:
+    paths: ['automation/py/**', 'platform-home-assignment/**']
+  pull_request:
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: automation/py
+
+jobs:
+  unit:
+    # Framework self-tests: fast, no SUT required.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: black --check .
+      - run: mypy
+      - run: pytest -m unit --cov --cov-report=xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: py-coverage, path: automation/py/coverage.xml }
+
+  e2e:
+    # UI + API + component tests against the real (pristine) SUT.
+    # CI pre-starts one SUT and the framework reuses it via SUT_MODE=external;
+    # logical isolation (scan-by-id + runId) keeps parallel workers safe.
+    needs: unit
+    runs-on: ubuntu-latest
+    env:
+      SUT_MODE: external
+      API_URL: http://localhost:8080
+      BASE_URL: http://localhost:3000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - name: Start SUT (pristine delays)
+        working-directory: platform-home-assignment
+        run: docker compose up -d --build
+      - name: Wait for API health
+        run: |
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:8080/api/health && break || sleep 3
+          done
+      - run: pip install -e ".[dev]"
+      - run: python -m playwright install --with-deps chromium
+      - run: pytest -m "api or component" -n 4 --html=report-api.html --self-contained-html
+      - run: pytest -m ui --html=report-ui.html --self-contained-html
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: py-html-reports, path: automation/py/report-*.html }
+      - name: Stop SUT
+        if: always()
+        working-directory: platform-home-assignment
+        run: docker compose down -v
